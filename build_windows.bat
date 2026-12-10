@@ -13,6 +13,10 @@ copy /Y "dist\ADB Distraction Blocker.exe" "release\portable\ADB Distraction Blo
 if errorlevel 1 exit /b %errorlevel%
 copy /Y "README.md" "release\portable\README.md" >nul
 if errorlevel 1 exit /b %errorlevel%
+copy /Y "LICENSE" "release\portable\LICENSE" >nul
+if errorlevel 1 exit /b %errorlevel%
+copy /Y "platform-tools-latest-windows\platform-tools\NOTICE.txt" "release\portable\NOTICE.txt" >nul
+if errorlevel 1 exit /b %errorlevel%
 
 powershell -NoProfile -Command "Compress-Archive -Path 'release\portable\*' -DestinationPath 'release\ADB-Distraction-Blocker-Windows.zip' -Force"
 if errorlevel 1 exit /b %errorlevel%

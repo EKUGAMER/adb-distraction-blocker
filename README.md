@@ -149,13 +149,20 @@ software you trust; inspect the source and build it yourself if preferred.
 - `platform-tools-latest-windows/platform-tools/` — bundled Android Platform
   Tools, including their upstream `NOTICE.txt`.
 
+## License
+
+The project code is provided under the [MIT License](LICENSE), which allows
+people to use, modify, and redistribute it subject to the license terms.
+
 ## Third-party software
 
 The bundled Android Platform Tools are provided by the Android Open Source
-Project. See
+Project and remain subject to their own upstream terms; the project MIT license
+does not replace those terms. See
 [`platform-tools-latest-windows/platform-tools/NOTICE.txt`](platform-tools-latest-windows/platform-tools/NOTICE.txt)
 and the bundled `source.properties` for the upstream notice and version
-information.
+information. The Windows release ZIP includes both the project license and the
+Android Platform Tools notice.
 
 ## License
 
