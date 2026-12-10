@@ -18,12 +18,18 @@ The dashboard manages these Android package IDs:
 | YouTube | `com.google.android.youtube` |
 | Chrome | `com.android.chrome` |
 | Play Store | `com.android.vending` |
+| Discord | `com.discord` |
+| Instagram | `com.instagram.android` |
 
 For each package, **Lock Distractions** attempts three actions:
 
 1. Disable the app for Android user 0 with `pm disable-user`.
 2. Suspend it with `pm suspend`.
 3. Deny background activity with `appops`.
+
+The app manages Android user 0 only; it does not target work profiles or other
+Android user profiles. If an app is missing or uses a different package ID, its
+commands can fail and the dashboard will show a partial result.
 
 The dashboard reports a complete lock or restore only when all three operations
 succeed for each selected app. Partial results are shown in the app-state list
@@ -45,6 +51,8 @@ device unpredictably.
 - To run from source: Python 3.11 or later with Tkinter. To build the Windows
   executable, install the pinned build dependency with
   `python -m pip install -r requirements-build.txt`.
+- Discord and Instagram entries apply to the standard Android package IDs
+  listed above. Device variants or cloned apps may use different package IDs.
 
 ## Install and launch the prebuilt app
 
@@ -76,7 +84,7 @@ are absent, it falls back to an `adb` command available on `PATH`.
 On Windows, install Python and PyInstaller, then run:
 
 ```bat
-python -m pip install pyinstaller
+python -m pip install -r requirements-build.txt
 build_windows.bat
 ```
 
@@ -163,10 +171,3 @@ does not replace those terms. See
 and the bundled `source.properties` for the upstream notice and version
 information. The Windows release ZIP includes both the project license and the
 Android Platform Tools notice.
-
-## License
-
-No project license was included in the supplied files. Until the owner adds a
-license, the project should be treated as having no grant for reuse or
-redistribution beyond applicable law. The Android Platform Tools retain their
-upstream terms in the included notice.

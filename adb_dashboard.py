@@ -39,12 +39,16 @@ DISTRACTION_APPS = [
     "com.google.android.youtube",
     "com.android.chrome",
     "com.android.vending",
+    "com.discord",
+    "com.instagram.android",
 ]
 
 APP_LABELS = {
     "com.google.android.youtube": "YouTube",
     "com.android.chrome":         "Chrome",
     "com.android.vending":        "Play Store",
+    "com.discord":                "Discord",
+    "com.instagram.android":      "Instagram",
 }
 
 POLL_INTERVAL_MS = 3000   # ADB connection check every 3 s
@@ -533,7 +537,8 @@ class ADBDashboard(tk.Tk):
         if not messagebox.askyesno(
             "Confirm App Lock",
             "Attempt to disable, suspend, and restrict background activity for "
-            "YouTube, Chrome, and Play Store on the connected device?\n\n"
+            f"{', '.join(APP_LABELS[pkg] for pkg in DISTRACTION_APPS)} "
+            "on the connected device?\n\n"
             "Android versions differ; check the activity log for partial failures. "
             "You can also manage apps with Android or ADB outside this dashboard.",
         ):
