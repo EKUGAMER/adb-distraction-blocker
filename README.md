@@ -11,7 +11,8 @@ every device. Keep another way to manage your phone available.
 
 ## What it does
 
-The dashboard manages these Android package IDs:
+Choose which installed packages to manage using the checkboxes. The catalog
+includes these common Android apps:
 
 | App | Package ID |
 | --- | --- |
@@ -20,6 +21,29 @@ The dashboard manages these Android package IDs:
 | Play Store | `com.android.vending` |
 | Discord | `com.discord` |
 | Instagram | `com.instagram.android` |
+| TikTok | `com.zhiliaoapp.musically` |
+| Snapchat | `com.snapchat.android` |
+| X | `com.twitter.android` |
+| Reddit | `com.reddit.frontpage` |
+| Threads | `com.instagram.barcelona` |
+| Facebook | `com.facebook.katana` |
+| Twitch | `tv.twitch.android.app` |
+| Kick | `com.kick.mobile` |
+| Netflix | `com.netflix.mediaclient` |
+| Telegram | `org.telegram.messenger` |
+| Brave | `com.brave.browser` |
+| Opera | `com.opera.browser` |
+| Opera GX | `com.opera.gx` |
+| Firefox | `org.mozilla.firefox` |
+| Samsung Internet | `com.sec.android.app.sbrowser` |
+| Microsoft Edge | `com.microsoft.emmx` |
+| DuckDuckGo | `com.duckduckgo.mobile.android` |
+
+The original five entries remain selected by default; change the selection
+before locking to manage a different set. Use **Add package ID** for an installed
+app with a different package ID. To find package IDs, connect the phone and run
+`adb shell pm list packages`. Custom package IDs must be valid Android package
+names.
 
 For each package, **Lock Distractions** attempts three actions:
 
@@ -33,9 +57,20 @@ commands can fail and the dashboard will show a partial result.
 
 The dashboard reports a complete lock or restore only when all three operations
 succeed for each selected app. Partial results are shown in the app-state list
-and activity log. **Unlock Apps** attempts to remove the suspension, enable the
-app, and allow background activity again. It does not save the previous
-app-ops setting; unlocking sets `RUN_ANY_IN_BACKGROUND` to `allow`.
+and activity log. While an app set is locked, selection controls are frozen
+until the dashboard password is entered. The password also enables **Unlock
+Apps**; the app remembers the exact packages targeted by the lock so selection
+changes cannot make it restore the wrong set. **Unlock Apps** attempts to remove
+the suspension, enable the app, and allow background activity again. It does
+not save the previous app-ops setting; unlocking sets
+`RUN_ANY_IN_BACKGROUND` to `allow`.
+
+Instagram Reels and YouTube Shorts are features inside Instagram and YouTube,
+not separate Android packages. Blocking either package blocks the whole app.
+Safari is not available on Android. Website services such as OnlyFans, Fansly,
+and Pornhub cannot be individually blocked by this package manager; if you have
+an installed Android app for one of them, add its package ID manually. Blocking
+a browser blocks the whole browser, not just selected websites.
 
 Only one authorized Android device may be connected at a time. When the
 dashboard finds multiple devices, it disables actions rather than choosing a
@@ -51,8 +86,9 @@ device unpredictably.
 - To run from source: Python 3.11 or later with Tkinter. To build the Windows
   executable, install the pinned build dependency with
   `python -m pip install -r requirements-build.txt`.
-- Discord and Instagram entries apply to the standard Android package IDs
-  listed above. Device variants or cloned apps may use different package IDs.
+- Catalog entries apply to the standard Android package IDs listed above.
+  Device variants or cloned apps may use different package IDs; use **Add
+  package ID** if you know the installed package name.
 
 ## Install and launch the prebuilt app
 
@@ -62,7 +98,7 @@ device unpredictably.
    characters).
 4. Connect your phone and accept its **Allow USB debugging?** prompt.
 5. Wait for the status indicator to show a connected device.
-6. Select **Lock Distractions** and confirm the operation.
+6. Select the apps to block, then select **Lock Distractions** and confirm.
 7. To restore apps, select **Authenticate**, enter the dashboard password, then
    select **Unlock Apps**.
 
@@ -108,14 +144,16 @@ published as workflow artifacts.
 
 ## Password and data
 
-- The password is a local gate for the **Unlock Apps** button. It is intended
-  to deter casual unlocking from this dashboard; it does not prevent someone
-  with computer access from using ADB or changing local files.
+- The password gates the **Unlock Apps** button and changes to a locked
+  selection. It deters casual changes from this dashboard; it does not prevent
+  someone with computer access from using ADB or changing local files.
 - The app stores a salted PBKDF2-HMAC-SHA-256 hash in `config.json` beside the
   executable (or beside the Python source when running from source). Existing
   SHA-256-only password files are upgraded after the password is successfully
   entered.
 - The app stores no plain-text password and makes no network connection.
+  Selected app IDs, custom app IDs, and the current lock target are saved in the
+  same local configuration file.
 - This local password is not your GitHub password, Android screen-lock code,
   or a credential requested by the developer.
 - Back up `config.json` if you need to preserve your existing password. Delete
@@ -135,8 +173,8 @@ published as workflow artifacts.
 - Read the activity log for the ADB response.
 - Some Android builds restrict package suspension or app-ops commands. This
   dashboard does not bypass Android's permissions or device policies.
-- The dashboard password only gates the app's restore button; it cannot prevent
-  other tools or a user with ADB access from changing app states.
+- The dashboard password cannot prevent other tools or a user with ADB access
+  from changing app states.
 - Reconnect the device and refresh its status before trying again.
 
 **Windows warns about the executable**

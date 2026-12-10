@@ -2,7 +2,10 @@ import unittest
 
 from adb_dashboard import (
     create_password_record,
+    is_valid_package_name,
+    normalize_package_ids,
     parse_adb_devices,
+    parse_package_list,
     sha256,
     verify_password,
 )
@@ -64,6 +67,31 @@ class AdbDeviceParsingTests(unittest.TestCase):
 
         self.assertFalse(connected)
         self.assertEqual(message, "No device connected")
+
+
+class AndroidPackageTests(unittest.TestCase):
+    def test_package_list_parser_ignores_non_package_output(self):
+        packages = parse_package_list(
+            "package:com.example.app\n"
+            "warning: partial results\n"
+            "package:com.example.browser\n"
+        )
+
+        self.assertEqual(packages, {"com.example.app", "com.example.browser"})
+
+    def test_custom_package_ids_must_be_valid_android_identifiers(self):
+        self.assertTrue(is_valid_package_name("com.example.app"))
+        self.assertFalse(is_valid_package_name("https://example.com"))
+        self.assertFalse(is_valid_package_name("com.example.app;command"))
+        self.assertFalse(is_valid_package_name("com"))
+
+    def test_normalize_package_ids_filters_invalid_and_duplicate_values(self):
+        packages = normalize_package_ids(
+            ["com.example.app", "com.example.app", "not a package"],
+            allowed={"com.example.app", "com.example.other"},
+        )
+
+        self.assertEqual(packages, ["com.example.app"])
 
 
 if __name__ == "__main__":

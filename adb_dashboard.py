@@ -14,6 +14,7 @@ import json
 import hashlib
 import hmac
 import os
+import re
 from queue import Empty, Queue
 import sys
 import time
@@ -35,21 +36,33 @@ ADB_EXECUTABLE = (
     / "adb.exe"
 )
 
-DISTRACTION_APPS = [
-    "com.google.android.youtube",
-    "com.android.chrome",
-    "com.android.vending",
-    "com.discord",
-    "com.instagram.android",
-]
-
-APP_LABELS = {
+APP_CATALOG = {
     "com.google.android.youtube": "YouTube",
-    "com.android.chrome":         "Chrome",
-    "com.android.vending":        "Play Store",
-    "com.discord":                "Discord",
-    "com.instagram.android":      "Instagram",
+    "com.android.chrome": "Chrome",
+    "com.android.vending": "Play Store",
+    "com.discord": "Discord",
+    "com.instagram.android": "Instagram",
+    "com.zhiliaoapp.musically": "TikTok",
+    "com.snapchat.android": "Snapchat",
+    "com.twitter.android": "X",
+    "com.reddit.frontpage": "Reddit",
+    "com.instagram.barcelona": "Threads",
+    "com.facebook.katana": "Facebook",
+    "tv.twitch.android.app": "Twitch",
+    "com.kick.mobile": "Kick",
+    "com.netflix.mediaclient": "Netflix",
+    "org.telegram.messenger": "Telegram",
+    "com.brave.browser": "Brave",
+    "com.opera.browser": "Opera",
+    "com.opera.gx": "Opera GX",
+    "org.mozilla.firefox": "Firefox",
+    "com.sec.android.app.sbrowser": "Samsung Internet",
+    "com.microsoft.emmx": "Microsoft Edge",
+    "com.duckduckgo.mobile.android": "DuckDuckGo",
 }
+DISTRACTION_APPS = tuple(APP_CATALOG)
+APP_LABELS = APP_CATALOG
+DEFAULT_SELECTED_APPS = tuple(DISTRACTION_APPS[:5])
 
 POLL_INTERVAL_MS = 3000   # ADB connection check every 3 s
 PASSWORD_ITERATIONS = 600_000
@@ -109,6 +122,39 @@ def verify_password(password: str, config: dict) -> bool:
     if "password_salt" not in config:
         return hmac.compare_digest(sha256(password), stored_hash)
     return False
+
+
+def is_valid_package_name(package_id: str) -> bool:
+    return isinstance(package_id, str) and re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+",
+        package_id,
+    ) is not None
+
+
+def normalize_package_ids(values, allowed=None) -> list[str]:
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    normalized = []
+    seen = set()
+    for package_id in values:
+        if (
+            is_valid_package_name(package_id)
+            and (allowed is None or package_id in allowed)
+            and package_id not in seen
+        ):
+            normalized.append(package_id)
+            seen.add(package_id)
+    return normalized
+
+
+def parse_package_list(output: str) -> set[str]:
+    return {
+        package_id
+        for line in output.splitlines()
+        if line.startswith("package:")
+        for package_id in [line[len("package:"):].strip()]
+        if is_valid_package_name(package_id)
+    }
 
 
 def load_config() -> dict:
@@ -195,8 +241,11 @@ class PasswordSetupDialog(tk.Toplevel):
 
         tk.Label(self, text="🔐 Create Your Dashboard Password",
                  font=("Segoe UI", 13, "bold"), bg=BG, fg=TEXT).pack(pady=(20, 4))
-        tk.Label(self, text="This local password gates the Unlock Apps action; it is not sent anywhere.",
-                 font=("Segoe UI", 9), bg=BG, fg=SUBTEXT).pack(pady=(0, 16))
+        tk.Label(
+            self,
+            text="This local password unlocks apps and selections; it is never sent anywhere.",
+            font=("Segoe UI", 9), bg=BG, fg=SUBTEXT,
+        ).pack(pady=(0, 16))
 
         frame = tk.Frame(self, bg=BG)
         frame.pack(padx=30, fill="x")
@@ -244,8 +293,9 @@ class ADBDashboard(tk.Tk):
 
         self.title("ADB Distraction Blocker")
         self.configure(bg=BG)
-        self.resizable(False, False)
-        self._center_window(560, 620)
+        self.resizable(True, True)
+        self.minsize(620, 650)
+        self._center_window(700, 780)
 
         self.config_data = load_config()
 
@@ -260,9 +310,34 @@ class ADBDashboard(tk.Tk):
         self._device_connected = False
         self._device_id = ""
         self._unlock_authenticated = False
+        self._lock_in_progress = False
+        self._unlock_in_progress = False
         self._app_states: dict[str, dict[str, bool]] = {}
         self._ui_events = Queue()
         self._status_check_running = False
+        self._last_app_refresh_error = ""
+        self._custom_app_ids = set(
+            normalize_package_ids(self.config_data.get("custom_apps"))
+        ) - set(APP_CATALOG)
+        self.app_labels = dict(APP_CATALOG)
+        for package_id in sorted(self._custom_app_ids):
+            self.app_labels[package_id] = package_id
+        self._locked_apps = normalize_package_ids(
+            self.config_data.get("locked_apps")
+        )
+        for package_id in self._locked_apps:
+            self.app_labels.setdefault(package_id, package_id)
+        self._app_packages = list(self.app_labels)
+        saved_selection = self.config_data.get("selected_apps")
+        if isinstance(saved_selection, (list, tuple, set)):
+            self._selected_apps = set(
+                normalize_package_ids(saved_selection, self.app_labels)
+            )
+        else:
+            self._selected_apps = set(DEFAULT_SELECTED_APPS)
+        self._selected_apps.update(self._locked_apps)
+        self._selection_vars: dict[str, tk.BooleanVar] = {}
+        self._selection_buttons: dict[str, tk.Checkbutton] = {}
 
         self._build_ui()
         self.after(100, self._process_ui_events)
@@ -319,27 +394,56 @@ class ADBDashboard(tk.Tk):
                                       relief="flat", padx=10, pady=3, cursor="hand2")
         self._refresh_btn.pack(side="right", padx=16)
 
-        # App state panel
-        apps_outer = tk.Frame(self, bg=BG, pady=10)
-        apps_outer.pack(fill="x", padx=20)
+        # Selectable app catalog
+        apps_outer = tk.Frame(self, bg=BG, pady=8)
+        apps_outer.pack(fill="both", expand=True, padx=20)
 
-        tk.Label(apps_outer, text="App States", font=("Segoe UI", 11, "bold"),
-                 bg=BG, fg=TEXT).pack(anchor="w", pady=(6, 8))
+        apps_heading = tk.Frame(apps_outer, bg=BG)
+        apps_heading.pack(fill="x", pady=(2, 6))
+        tk.Label(apps_heading, text="Choose apps to block",
+                 font=("Segoe UI", 11, "bold"), bg=BG, fg=TEXT).pack(side="left")
+        self._add_app_btn = tk.Button(
+            apps_heading, text="Add package ID", command=self._add_custom_app,
+            bg=PANEL, fg=TEXT, font=("Segoe UI", 9), relief="flat",
+            padx=10, pady=4, cursor="hand2",
+        )
+        self._add_app_btn.pack(side="right")
 
+        tk.Label(
+            apps_outer,
+            text="Select installed apps. Reels and Shorts are part of Instagram and YouTube.",
+            font=("Segoe UI", 8), bg=BG, fg=SUBTEXT, anchor="w",
+        ).pack(fill="x", pady=(0, 5))
+
+        list_frame = tk.Frame(apps_outer, bg=BG)
+        list_frame.pack(fill="both", expand=True)
+        app_scroll = ttk.Scrollbar(list_frame, orient="vertical")
+        app_scroll.pack(side="right", fill="y")
+        self._app_canvas = tk.Canvas(
+            list_frame, bg=BG, highlightthickness=0, height=230,
+            yscrollcommand=app_scroll.set,
+        )
+        self._app_canvas.pack(side="left", fill="both", expand=True)
+        app_scroll.config(command=self._app_canvas.yview)
+        self._app_rows_frame = tk.Frame(self._app_canvas, bg=BG)
+        self._app_canvas_window = self._app_canvas.create_window(
+            (0, 0), window=self._app_rows_frame, anchor="nw"
+        )
+        self._app_rows_frame.bind(
+            "<Configure>",
+            lambda _event: self._app_canvas.configure(
+                scrollregion=self._app_canvas.bbox("all")
+            ),
+        )
+        self._app_canvas.bind(
+            "<Configure>",
+            lambda event: self._app_canvas.itemconfigure(
+                self._app_canvas_window, width=event.width
+            ),
+        )
         self._app_state_labels: dict[str, tk.Label] = {}
-        for pkg in DISTRACTION_APPS:
-            row = tk.Frame(apps_outer, bg=PANEL, pady=8, padx=14)
-            row.pack(fill="x", pady=3)
-
-            tk.Label(row, text=APP_LABELS[pkg], font=("Segoe UI", 10, "bold"),
-                     bg=PANEL, fg=TEXT, width=14, anchor="w").pack(side="left")
-            tk.Label(row, text=pkg, font=("Segoe UI", 8), bg=PANEL,
-                     fg=SUBTEXT, anchor="w").pack(side="left", padx=(4, 0))
-
-            lbl = tk.Label(row, text="Unknown", font=("Segoe UI", 9, "bold"),
-                           bg=PANEL, fg=WARNING, anchor="e")
-            lbl.pack(side="right")
-            self._app_state_labels[pkg] = lbl
+        for package_id in self._app_packages:
+            self._add_app_row(package_id)
 
         # Separator
         ttk.Separator(self, orient="horizontal").pack(fill="x", padx=20, pady=14)
@@ -377,7 +481,7 @@ class ADBDashboard(tk.Tk):
 
         self._auth_label = tk.Label(
             auth_frame,
-            text="🔑 Enter password to enable 'Unlock Apps'",
+            text="🔑 Authenticate to unlock apps or edit a locked selection",
             font=("Segoe UI", 9), bg=BG, fg=SUBTEXT,
         )
         self._auth_label.pack(side="left")
@@ -422,6 +526,160 @@ class ADBDashboard(tk.Tk):
         chg_pw_lbl.bind("<Button-1>", lambda e: self._change_password())
         tk.Label(footer, text="Requires USB Debugging enabled",
                  font=("Segoe UI", 9), bg=ACCENT, fg=SUBTEXT).pack(side="right", padx=12)
+
+        self._update_selection_controls()
+        self._refresh_action_buttons()
+
+    def _add_app_row(self, package_id: str):
+        row = tk.Frame(self._app_rows_frame, bg=PANEL, pady=5, padx=8)
+        row.pack(fill="x", pady=2)
+
+        selected = tk.BooleanVar(value=package_id in self._selected_apps)
+        self._selection_vars[package_id] = selected
+        checkbox = tk.Checkbutton(
+            row,
+            text=self.app_labels[package_id],
+            variable=selected,
+            command=lambda pkg=package_id: self._on_app_selection_changed(pkg),
+            font=("Segoe UI", 9, "bold"),
+            bg=PANEL, fg=TEXT, activebackground=PANEL, activeforeground=TEXT,
+            selectcolor=ACCENT, anchor="w", width=16, relief="flat",
+            highlightthickness=0, cursor="hand2",
+        )
+        checkbox.pack(side="left")
+        self._selection_buttons[package_id] = checkbox
+
+        tk.Label(
+            row, text=package_id, font=("Segoe UI", 8),
+            bg=PANEL, fg=SUBTEXT, anchor="w",
+        ).pack(side="left", fill="x", expand=True, padx=(4, 8))
+        status = tk.Label(
+            row, text="Connect device", font=("Segoe UI", 8, "bold"),
+            bg=PANEL, fg=WARNING, anchor="e",
+        )
+        status.pack(side="right")
+        self._app_state_labels[package_id] = status
+
+    def _save_app_configuration(self) -> bool:
+        self.config_data["selected_apps"] = sorted(self._selected_apps)
+        self.config_data["custom_apps"] = sorted(self._custom_app_ids)
+        self.config_data["locked_apps"] = list(self._locked_apps)
+        try:
+            save_config(self.config_data)
+        except OSError as error:
+            self._log(f"Could not save app settings: {error}", color=LOCKED)
+            messagebox.showerror(
+                "Settings Not Saved",
+                f"Could not save the app selections to config.json:\n{error}",
+                parent=self,
+            )
+            return False
+        return True
+
+    def _on_app_selection_changed(self, package_id: str):
+        if self._lock_in_progress or self._unlock_in_progress or (
+            self._locked_apps and not self._unlock_authenticated
+        ):
+            self._selection_vars[package_id].set(
+                package_id in self._selected_apps
+            )
+            return
+
+        was_selected = package_id in self._selected_apps
+        if self._selection_vars[package_id].get():
+            self._selected_apps.add(package_id)
+        else:
+            self._selected_apps.discard(package_id)
+
+        if not self._save_app_configuration():
+            if was_selected:
+                self._selected_apps.add(package_id)
+            else:
+                self._selected_apps.discard(package_id)
+            self._selection_vars[package_id].set(was_selected)
+        self._update_selection_controls()
+        self._refresh_action_buttons()
+
+    def _add_custom_app(self):
+        package_id = simpledialog.askstring(
+            "Add Android app",
+            "Enter the installed app's Android package ID (not a website address):",
+            parent=self,
+        )
+        if package_id is None:
+            return
+        package_id = package_id.strip()
+        if not is_valid_package_name(package_id):
+            messagebox.showerror(
+                "Invalid Package ID",
+                "Enter a package ID such as com.example.app.",
+                parent=self,
+            )
+            return
+        if package_id in self.app_labels:
+            messagebox.showinfo(
+                "Already Added",
+                f"{self.app_labels[package_id]} is already in the app list.",
+                parent=self,
+            )
+            return
+
+        self._custom_app_ids.add(package_id)
+        self.app_labels[package_id] = package_id
+        self._app_packages.append(package_id)
+        if not self._save_app_configuration():
+            self._custom_app_ids.discard(package_id)
+            self.app_labels.pop(package_id, None)
+            self._app_packages.remove(package_id)
+            return
+
+        self._add_app_row(package_id)
+        self._update_selection_controls()
+        self._log(f"Added custom app package: {package_id}")
+
+    def _update_selection_controls(self):
+        locked_without_auth = bool(self._locked_apps) and not self._unlock_authenticated
+        controls_locked = (
+            self._lock_in_progress or self._unlock_in_progress or locked_without_auth
+        )
+        for package_id, checkbox in self._selection_buttons.items():
+            installed = self._app_states.get(package_id, {}).get("installed")
+            unavailable = (
+                self._device_connected
+                and installed is False
+                and package_id not in self._selected_apps
+            )
+            checkbox.config(
+                state="disabled" if controls_locked or unavailable else "normal"
+            )
+        self._add_app_btn.config(
+            state="disabled" if controls_locked else "normal"
+        )
+
+    def _refresh_action_buttons(self):
+        if not hasattr(self, "_lock_btn"):
+            return
+        lock_enabled = (
+            self._device_connected
+            and not self._locked_apps
+            and not self._lock_in_progress
+            and not self._unlock_in_progress
+        )
+        unlock_enabled = (
+            self._device_connected
+            and self._unlock_authenticated
+            and bool(self._locked_apps or self._selected_apps)
+            and not self._lock_in_progress
+            and not self._unlock_in_progress
+        )
+        self._lock_btn.config(
+            state="normal" if lock_enabled else "disabled"
+        )
+        self._unlock_btn.config(
+            state="normal" if unlock_enabled else "disabled",
+            bg=BTN_UNLOCK if unlock_enabled else ACCENT,
+            fg="white" if unlock_enabled else SUBTEXT,
+        )
 
     # ── Logging ───────────────────────────────────────────────────────────────
 
@@ -474,21 +732,18 @@ class ADBDashboard(tk.Tk):
             self._status_label.config(
                 text=f"Connected · {info}", fg=UNLOCKED
             )
-            self._lock_btn.config(state="normal")
-            self._unlock_btn.config(
-                state="normal" if self._unlock_authenticated else "disabled",
-                bg=BTN_UNLOCK if self._unlock_authenticated else ACCENT,
-                fg="white" if self._unlock_authenticated else SUBTEXT,
-            )
+            self._refresh_action_buttons()
+            self._update_selection_controls()
             self._refresh_app_states()
         else:
             self._device_id = ""
             self._reset_unlock_authentication()
             self._status_dot.config(fg=LOCKED)
             self._status_label.config(text=info, fg=LOCKED)
-            self._lock_btn.config(state="disabled")
+            self._refresh_action_buttons()
             for lbl in self._app_state_labels.values():
-                lbl.config(text="No Device", fg=WARNING)
+                lbl.config(text="Connect device", fg=WARNING)
+            self._update_selection_controls()
 
     # ── App state refresh ─────────────────────────────────────────────────────
 
@@ -500,33 +755,57 @@ class ADBDashboard(tk.Tk):
         ).start()
 
     def _do_refresh_app_states(self, device_serial: str):
-        states = {}
-        for pkg in DISTRACTION_APPS:
-            # Check enabled
-            ok_e, out_e = run_adb(
-                "shell", "pm", "list", "packages", "-e", pkg, serial=device_serial
+        ok_installed, installed_output = run_adb(
+            "shell", "pm", "list", "packages", serial=device_serial
+        )
+        if not ok_installed:
+            self._ui_events.put(
+                (self._show_app_refresh_error, (installed_output,))
             )
-            enabled = ok_e and f"package:{pkg}" in out_e
-            # Check suspended (-s flag lists suspended packages)
-            ok_s, out_s = run_adb(
-                "shell", "pm", "list", "packages", "-s", pkg, serial=device_serial
+            return
+
+        ok_disabled, disabled_output = run_adb(
+            "shell", "pm", "list", "packages", "-d", serial=device_serial
+        )
+        if not ok_disabled:
+            self._ui_events.put(
+                (self._show_app_refresh_error, (disabled_output,))
             )
-            suspended = ok_s and f"package:{pkg}" in out_s
-            states[pkg] = {"enabled": enabled, "suspended": suspended}
+            return
+
+        installed = parse_package_list(installed_output)
+        disabled = parse_package_list(disabled_output)
+        states = {
+            package_id: {
+                "installed": package_id in installed,
+                "enabled": package_id in installed and package_id not in disabled,
+                "suspended": False,
+            }
+            for package_id in self._app_packages
+        }
         self._ui_events.put((self._update_app_state_labels, (states,)))
 
+    def _show_app_refresh_error(self, error: str):
+        if error != self._last_app_refresh_error:
+            self._log(f"Could not refresh app states: {error}", color=WARNING)
+            self._last_app_refresh_error = error
+        for lbl in self._app_state_labels.values():
+            lbl.config(text="Check failed", fg=WARNING)
+
     def _update_app_state_labels(self, states: dict):
+        self._last_app_refresh_error = ""
         self._app_states = states
         for pkg, info in states.items():
             lbl = self._app_state_labels[pkg]
             enabled   = info.get("enabled", True)
-            suspended = info.get("suspended", False)
-            if suspended:
-                lbl.config(text="⛔ Strong Lock", fg=LOCKED)
+            installed = info.get("installed", False)
+            if not installed:
+                lbl.config(text="Not installed", fg=SUBTEXT)
             elif not enabled:
                 lbl.config(text="● Disabled", fg=WARNING)
             else:
                 lbl.config(text="● Enabled", fg=UNLOCKED)
+        self._update_selection_controls()
 
     # ── Lock ──────────────────────────────────────────────────────────────────
 
@@ -534,27 +813,64 @@ class ADBDashboard(tk.Tk):
         if not self._device_connected:
             messagebox.showwarning("No Device", "Connect and authorize one Android device.")
             return
+        if self._locked_apps:
+            messagebox.showwarning(
+                "Apps Already Restricted",
+                "Authenticate and unlock the current app set before starting another lock.",
+                parent=self,
+            )
+            return
+        selected_apps = sorted(self._selected_apps)
+        if not selected_apps:
+            messagebox.showwarning(
+                "No Apps Selected",
+                "Select at least one installed app before locking.",
+                parent=self,
+            )
+            return
+        missing_apps = [
+            package_id for package_id in selected_apps
+            if self._app_states.get(package_id, {}).get("installed") is False
+        ]
+        if missing_apps:
+            messagebox.showwarning(
+                "App Not Installed",
+                "Unselect packages not installed on this device or add the correct "
+                "package ID:\n\n" + "\n".join(missing_apps),
+                parent=self,
+            )
+            return
         if not messagebox.askyesno(
             "Confirm App Lock",
             "Attempt to disable, suspend, and restrict background activity for "
-            f"{', '.join(APP_LABELS[pkg] for pkg in DISTRACTION_APPS)} "
+            f"{', '.join(self.app_labels[pkg] for pkg in selected_apps)} "
             "on the connected device?\n\n"
             "Android versions differ; check the activity log for partial failures. "
             "You can also manage apps with Android or ADB outside this dashboard.",
+            parent=self,
         ):
             return
 
+        self._locked_apps = selected_apps
+        if not self._save_app_configuration():
+            self._locked_apps = []
+            self.config_data["locked_apps"] = []
+            return
+
+        self._lock_in_progress = True
+        self._update_selection_controls()
+        self._refresh_action_buttons()
         self._lock_btn.config(state="disabled", text="Locking…")
         self._log("Applying app restrictions…")
         threading.Thread(
             target=self._do_lock,
-            args=(self._device_id,),
+            args=(self._device_id, selected_apps),
             daemon=True,
         ).start()
 
-    def _do_lock(self, device_serial: str):
+    def _do_lock(self, device_serial: str, packages: list[str]):
         results = []
-        for pkg in DISTRACTION_APPS:
+        for pkg in packages:
             pkg_results = []
 
             # Layer 1 — disable-user
@@ -583,10 +899,14 @@ class ADBDashboard(tk.Tk):
 
     def _finish_lock(self, results):
         any_failed = False
+        requested_apps = list(self._locked_apps)
+        restricted_apps = []
         for pkg, pkg_results in results:
-            label = APP_LABELS[pkg]
+            label = self.app_labels.get(pkg, pkg)
             successes = [name for name, ok, _ in pkg_results if ok]
             failures  = [(name, out) for name, ok, out in pkg_results if not ok]
+            if successes:
+                restricted_apps.append(pkg)
 
             for name, out in failures:
                 self._log(f"✗ {label} [{name}]: {out}", color=LOCKED)
@@ -601,12 +921,24 @@ class ADBDashboard(tk.Tk):
                 color = WARNING if successes else LOCKED
                 self._app_state_labels[pkg].config(text=state, fg=color)
 
-        self._lock_btn.config(state="normal", text="🔒  Lock Distractions")
+        self._lock_in_progress = False
+        self._locked_apps = restricted_apps
+        if not self._save_app_configuration():
+            self._locked_apps = requested_apps
+            self.config_data["locked_apps"] = requested_apps
+        self._update_selection_controls()
+        self._refresh_action_buttons()
+        self._lock_btn.config(text="🔒  Lock Distractions")
 
         if any_failed:
             messagebox.showwarning("Partial Lock", "Some layers failed. Check the activity log.")
         else:
-            messagebox.showinfo("Apps Restricted", "All requested restrictions succeeded.")
+            messagebox.showinfo(
+                "Apps Restricted",
+                "All requested restrictions succeeded. Enter your password to "
+                "change the selection or restore the apps.",
+                parent=self,
+            )
 
 
 
@@ -615,7 +947,7 @@ class ADBDashboard(tk.Tk):
     def _authenticate(self):
         pw = simpledialog.askstring(
             "Authentication",
-            "Enter your dashboard password to enable 'Unlock Apps':",
+            "Enter your dashboard password to unlock apps or edit the locked selection:",
             show="●",
             parent=self,
         )
@@ -626,11 +958,12 @@ class ADBDashboard(tk.Tk):
                 self.config_data.update(create_password_record(pw))
                 save_config(self.config_data)
             self._unlock_authenticated = True
-            self._unlock_btn.config(
-                state="normal" if self._device_connected else "disabled",
-                bg=BTN_UNLOCK, fg="white",
+            self._auth_label.config(
+                text="✅ Authenticated – you can unlock apps and change selections",
+                fg=UNLOCKED,
             )
-            self._auth_label.config(text="✅ Authenticated – Unlock Apps is enabled", fg=UNLOCKED)
+            self._update_selection_controls()
+            self._refresh_action_buttons()
             self._log("Authentication successful.")
         else:
             messagebox.showerror("Wrong Password", "Incorrect password. Try again.")
@@ -645,18 +978,40 @@ class ADBDashboard(tk.Tk):
         if not self._unlock_authenticated:
             messagebox.showwarning("Not Authenticated", "Please authenticate first.")
             return
+        packages = list(self._locked_apps)
+        if not packages:
+            packages = [
+                package_id for package_id in sorted(self._selected_apps)
+                if self._app_states.get(package_id, {}).get("installed") is not False
+            ]
+        if not packages:
+            messagebox.showwarning(
+                "No Apps Selected",
+                "Select at least one app to restore.",
+                parent=self,
+            )
+            return
+        if not self._locked_apps:
+            self._locked_apps = packages
+            if not self._save_app_configuration():
+                self._locked_apps = []
+                self.config_data["locked_apps"] = []
+                return
 
+        self._unlock_in_progress = True
+        self._update_selection_controls()
+        self._refresh_action_buttons()
         self._unlock_btn.config(state="disabled", text="Unlocking…")
         self._log("Unlocking distraction apps…")
         threading.Thread(
             target=self._do_unlock,
-            args=(self._device_id,),
+            args=(self._device_id, packages),
             daemon=True,
         ).start()
 
-    def _do_unlock(self, device_serial: str):
+    def _do_unlock(self, device_serial: str, packages: list[str]):
         results = []
-        for pkg in DISTRACTION_APPS:
+        for pkg in packages:
             pkg_results = []
 
             # Reverse Layer 2 — unsuspend first so pm enable can work
@@ -686,7 +1041,7 @@ class ADBDashboard(tk.Tk):
     def _finish_unlock(self, results):
         any_failed = False
         for pkg, pkg_results in results:
-            label = APP_LABELS[pkg]
+            label = self.app_labels.get(pkg, pkg)
             successes = [name for name, ok, _ in pkg_results if ok]
             failures  = [(name, out) for name, ok, out in pkg_results if not ok]
 
@@ -703,6 +1058,14 @@ class ADBDashboard(tk.Tk):
                 color = WARNING if successes else LOCKED
                 self._app_state_labels[pkg].config(text=state, fg=color)
 
+        self._unlock_in_progress = False
+        if not any_failed:
+            restored_apps = list(self._locked_apps)
+            self._locked_apps = []
+            if not self._save_app_configuration():
+                self._locked_apps = restored_apps
+                self.config_data["locked_apps"] = restored_apps
+
         # Reset auth after unlock
         self._reset_unlock_authentication()
 
@@ -713,11 +1076,13 @@ class ADBDashboard(tk.Tk):
 
     def _reset_unlock_authentication(self):
         self._unlock_authenticated = False
-        self._unlock_btn.config(state="disabled", bg=ACCENT, fg=SUBTEXT)
         self._unlock_btn.config(text="🔓  Unlock Apps")
         self._auth_label.config(
-            text="🔑 Enter password to enable 'Unlock Apps'", fg=SUBTEXT
+            text="🔑 Authenticate to unlock apps or edit a locked selection",
+            fg=SUBTEXT,
         )
+        self._update_selection_controls()
+        self._refresh_action_buttons()
 
     # ── Change password ───────────────────────────────────────────────────────
 
