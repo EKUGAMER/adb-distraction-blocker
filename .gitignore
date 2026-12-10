@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/
+release/
+config.json
+ADB Distraction blocker (Window Software)/
