@@ -59,6 +59,12 @@ APP_CATALOG = {
     "com.sec.android.app.sbrowser": "Samsung Internet",
     "com.microsoft.emmx": "Microsoft Edge",
     "com.duckduckgo.mobile.android": "DuckDuckGo",
+    "com.whatsapp": "WhatsApp",
+    "com.facebook.orca": "Messenger",
+    "com.spotify.music": "Spotify",
+    "com.roblox.client": "Roblox",
+    "com.pinterest": "Pinterest",
+    "com.linkedin.android": "LinkedIn",
 }
 DISTRACTION_APPS = tuple(APP_CATALOG)
 APP_LABELS = APP_CATALOG

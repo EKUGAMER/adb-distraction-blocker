@@ -38,6 +38,12 @@ includes these common Android apps:
 | Samsung Internet | `com.sec.android.app.sbrowser` |
 | Microsoft Edge | `com.microsoft.emmx` |
 | DuckDuckGo | `com.duckduckgo.mobile.android` |
+| WhatsApp | `com.whatsapp` |
+| Messenger | `com.facebook.orca` |
+| Spotify | `com.spotify.music` |
+| Roblox | `com.roblox.client` |
+| Pinterest | `com.pinterest` |
+| LinkedIn | `com.linkedin.android` |
 
 The original five entries remain selected by default; change the selection
 before locking to manage a different set. Use **Add package ID** for an installed
