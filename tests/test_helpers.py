@@ -1,10 +1,13 @@
 import unittest
+import json
 
 from adb_dashboard import (
     create_password_record,
     is_valid_package_name,
     normalize_package_ids,
+    normalize_dns_snapshot,
     parse_adb_devices,
+    parse_dns_snapshot,
     parse_package_list,
     sha256,
     verify_password,
@@ -92,6 +95,61 @@ class AndroidPackageTests(unittest.TestCase):
         )
 
         self.assertEqual(packages, ["com.example.app"])
+
+
+class DnsSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.snapshot = [
+            {
+                "interface_guid": "12345678-1234-5678-1234-567812345678",
+                "interface_index": 12,
+                "interface_alias": "Wi-Fi",
+                "address_family": "IPv4",
+                "dns_source": "dhcp",
+                "server_addresses": ["192.0.2.1"],
+            },
+            {
+                "interface_guid": "12345678-1234-5678-1234-567812345678",
+                "interface_index": 12,
+                "interface_alias": "Wi-Fi",
+                "address_family": "IPv6",
+                "dns_source": "static",
+                "server_addresses": ["2001:db8::1"],
+            },
+        ]
+
+    def test_parse_dns_snapshot_validates_and_normalizes_addresses(self):
+        snapshot = parse_dns_snapshot(json.dumps(self.snapshot))
+
+        self.assertEqual(snapshot[0]["server_addresses"], ["192.0.2.1"])
+        self.assertEqual(snapshot[1]["server_addresses"], ["2001:db8::1"])
+
+    def test_rejects_dns_address_family_mismatch(self):
+        self.snapshot[0]["server_addresses"] = ["2001:db8::1"]
+
+        with self.assertRaisesRegex(ValueError, "family mismatch"):
+            normalize_dns_snapshot(self.snapshot)
+
+    def test_rejects_duplicate_adapter_family_records(self):
+        self.snapshot.append(dict(self.snapshot[0]))
+
+        with self.assertRaisesRegex(ValueError, "invalid settings"):
+            normalize_dns_snapshot(self.snapshot)
+
+    def test_rejects_malformed_saved_snapshot(self):
+        with self.assertRaisesRegex(ValueError, "restore point"):
+            normalize_dns_snapshot(
+                [
+                    {
+                        "interface_guid": "not-a-guid",
+                        "interface_index": 1,
+                        "interface_alias": "Wi-Fi",
+                        "address_family": "IPv4",
+                        "dns_source": "dhcp",
+                        "server_addresses": [],
+                    }
+                ]
+            )
 
 
 if __name__ == "__main__":

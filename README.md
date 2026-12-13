@@ -2,7 +2,8 @@
 
 A Windows desktop dashboard for temporarily blocking and restoring selected
 Android apps over Android Debug Bridge (ADB). The app includes the Windows ADB
-executable and asks you to create a local password on first launch.
+executable, asks you to create a local password on first launch, and includes
+an optional Web Safety DNS setting for the Windows laptop.
 
 > **Important:** This tool changes package-manager and app-operations settings on
 > your connected phone. Review each confirmation before proceeding. Android
@@ -82,11 +83,33 @@ Only one authorized Android device may be connected at a time. When the
 dashboard finds multiple devices, it disables actions rather than choosing a
 device unpredictably.
 
+## Optional Web Safety DNS (Windows laptop)
+
+Open **Web Safety** and enable the Cloudflare Family DNS filter to block many
+adult-content and malware domains on the laptop's physical network adapters.
+Windows administrator rights are required. Before changing settings, the app
+saves the existing IPv4 and IPv6 DNS configuration in the local `config.json`.
+Use **Restore DNS (Password)** in the app to restore it.
+
+This is a domain-level filter, not a content scanner. It cannot reliably
+identify gore or other graphic material inside pages, images, videos, search
+results, or social-media feeds. It also cannot guarantee protection against
+administrator-level changes, VPNs, encrypted DNS, or other bypasses. For
+stronger household controls, use a standard Windows account and have a trusted
+administrator retain the administrator password.
+
+When enabled, DNS domain lookups from Windows are sent to Cloudflare Family.
+Review [Cloudflare's 1.1.1.1 privacy policy](https://www.cloudflare.com/privacypolicy/)
+before enabling the filter. The feature changes physical adapters only and
+does not filter your Android phone or other devices.
+
 ## Requirements
 
 - Windows 10 or later (64-bit recommended).
 - An Android phone with **Developer options** and **USB debugging** enabled.
 - A USB cable and authorization of this computer on the phone.
+- Windows administrator permission is required only to enable or restore Web
+  Safety DNS settings.
 - For the prebuilt release ZIP: no separate Python or ADB installation is
   needed.
 - To run from source: Python 3.11 or later with Tkinter. To build the Windows
@@ -99,8 +122,8 @@ device unpredictably.
 ## Install and launch the prebuilt app
 
 1. Download and extract
-   [`ADB-Distraction-Blocker-Windows.zip`](https://github.com/EKUGAMER/adb-distraction-blocker/releases/download/v0.4.0/ADB-Distraction-Blocker-Windows.zip)
-   from the [v0.4.0 pre-release](https://github.com/EKUGAMER/adb-distraction-blocker/releases/tag/v0.4.0).
+   [`ADB-Distraction-Blocker-Windows.zip`](https://github.com/EKUGAMER/adb-distraction-blocker/releases/download/v0.5.0/ADB-Distraction-Blocker-Windows.zip)
+   from the [v0.5.0 pre-release](https://github.com/EKUGAMER/adb-distraction-blocker/releases/tag/v0.5.0).
 2. Run `ADB Distraction Blocker.exe`.
 3. On first launch, create and confirm a dashboard password (at least eight
    characters).
@@ -111,7 +134,9 @@ device unpredictably.
    select **Unlock Apps**.
 
 Use **Refresh** to check the connection manually. The dashboard also checks
-the ADB connection periodically.
+the ADB connection periodically. To use Web Safety DNS, right-click the app,
+choose **Run as administrator**, then open **Web Safety**. You can run the app
+normally for Android app controls.
 
 ## Run from source
 
@@ -159,9 +184,11 @@ published as workflow artifacts.
   executable (or beside the Python source when running from source). Existing
   SHA-256-only password files are upgraded after the password is successfully
   entered.
-- The app stores no plain-text password and makes no network connection.
-  Selected app IDs, custom app IDs, and the current lock target are saved in the
-  same local configuration file.
+- The app stores no plain-text password. It does not send your password or
+  selections to a server. When Web Safety DNS is enabled, Windows sends domain
+  lookups to Cloudflare Family.
+- Selected app IDs, custom app IDs, the current lock target, and the DNS
+  restore point are saved in the same local configuration file.
 - This local password is not your GitHub password, Android screen-lock code,
   or a credential requested by the developer.
 - Back up `config.json` if you need to preserve your existing password. Delete

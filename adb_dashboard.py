@@ -15,6 +15,9 @@ import hashlib
 import hmac
 import os
 import re
+import ctypes
+import ipaddress
+import uuid
 from queue import Empty, Queue
 import sys
 import time
@@ -73,6 +76,10 @@ DEFAULT_SELECTED_APPS = tuple(DISTRACTION_APPS[:5])
 POLL_INTERVAL_MS = 3000   # ADB connection check every 3 s
 PASSWORD_ITERATIONS = 600_000
 PASSWORD_ALGORITHM = "pbkdf2_sha256"
+FAMILY_DNS_SERVERS = {
+    "IPv4": ("1.1.1.3", "1.0.0.3"),
+    "IPv6": ("2606:4700:4700::1113", "2606:4700:4700::1003"),
+}
 
 # ── Color palette (dark theme) ───────────────────────────────────────────────
 
@@ -163,6 +170,318 @@ def parse_package_list(output: str) -> set[str]:
     }
 
 
+def normalize_dns_snapshot(values) -> list[dict]:
+    if not isinstance(values, list) or not values or len(values) > 128:
+        raise ValueError("The saved DNS restore point is empty or invalid.")
+
+    normalized = []
+    seen = set()
+    for item in values:
+        if not isinstance(item, dict):
+            raise ValueError("The saved DNS restore point contains an invalid entry.")
+        try:
+            interface_guid = str(uuid.UUID(item["interface_guid"]))
+            interface_index = int(item["interface_index"])
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise ValueError("The saved DNS restore point has an invalid adapter.") from error
+
+        alias = item.get("interface_alias")
+        family = item.get("address_family")
+        dns_source = item.get("dns_source")
+        addresses = item.get("server_addresses")
+        key = (interface_guid, family)
+        if (
+            not isinstance(alias, str)
+            or not alias
+            or len(alias) > 256
+            or not 1 <= interface_index <= 65535
+            or not isinstance(family, str)
+            or family not in FAMILY_DNS_SERVERS
+            or not isinstance(dns_source, str)
+            or dns_source not in {"dhcp", "static"}
+            or not isinstance(addresses, list)
+            or len(addresses) > 16
+            or key in seen
+        ):
+            raise ValueError("The saved DNS restore point contains invalid settings.")
+
+        valid_addresses = []
+        for address in addresses:
+            if not isinstance(address, str):
+                raise ValueError("The saved DNS restore point contains an invalid DNS address.")
+            try:
+                parsed_address = ipaddress.ip_address(address)
+            except ValueError as error:
+                raise ValueError(
+                    "The saved DNS restore point contains an invalid DNS address."
+                ) from error
+            expected_version = 4 if family == "IPv4" else 6
+            if parsed_address.version != expected_version:
+                raise ValueError(
+                    "The saved DNS restore point has an address-family mismatch."
+                )
+            valid_addresses.append(str(parsed_address))
+
+        seen.add(key)
+        normalized.append(
+            {
+                "interface_guid": interface_guid,
+                "interface_index": interface_index,
+                "interface_alias": alias,
+                "address_family": family,
+                "dns_source": dns_source,
+                "server_addresses": valid_addresses,
+            }
+        )
+    return normalized
+
+
+def parse_dns_snapshot(output: str) -> list[dict]:
+    try:
+        values = json.loads(output)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise ValueError("Windows returned an unreadable DNS configuration.") from error
+    return normalize_dns_snapshot(values)
+
+
+def is_running_as_administrator() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+def run_powershell(script: str, input_text: str | None = None) -> str:
+    command = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            creationflags=(
+                subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            ),
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
+        raise RuntimeError(f"Could not run the Windows DNS command: {error}") from error
+    if result.returncode != 0:
+        details = (result.stderr or result.stdout).strip()
+        raise RuntimeError(details or "The Windows DNS command failed.")
+    return result.stdout.strip()
+
+
+def read_windows_dns_snapshot() -> list[dict]:
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$snapshot = New-Object 'System.Collections.Generic.List[object]'
+$adapters = @(Get-NetAdapter -Physical -IncludeHidden |
+    Where-Object { $_.Status -ne 'Disabled' })
+if ($adapters.Count -eq 0) {
+    throw 'No physical network adapters were found.'
+}
+foreach ($adapter in $adapters) {
+    foreach ($family in @('IPv4', 'IPv6')) {
+        $dns = Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex `
+            -AddressFamily $family -ErrorAction Stop
+        $service = if ($family -eq 'IPv4') { 'Tcpip' } else { 'Tcpip6' }
+        $interfaceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\' +
+            $service + '\Parameters\Interfaces\{' +
+            $adapter.InterfaceGuid.ToString() + '}'
+        $staticDns = ''
+        if (Test-Path -LiteralPath $interfaceKey) {
+            $registrySettings = Get-ItemProperty -LiteralPath $interfaceKey `
+                -Name NameServer -ErrorAction SilentlyContinue
+            if ($null -ne $registrySettings) {
+                $staticDns = [string]$registrySettings.NameServer
+            }
+        }
+        $snapshot.Add([pscustomobject]@{
+            interface_guid = $adapter.InterfaceGuid.ToString()
+            interface_index = [int]$adapter.ifIndex
+            interface_alias = [string]$adapter.Name
+            address_family = $family
+            dns_source = if ([string]::IsNullOrWhiteSpace($staticDns)) {
+                'dhcp'
+            } else {
+                'static'
+            }
+            server_addresses = @($dns.ServerAddresses)
+        })
+    }
+}
+ConvertTo-Json -InputObject @($snapshot.ToArray()) -Depth 4 -Compress
+"""
+    return parse_dns_snapshot(run_powershell(script))
+
+
+def run_windows_dns_operation(snapshot: list[dict], operation: str):
+    if operation not in {"filter", "restore"}:
+        raise ValueError("Unsupported DNS operation.")
+    entries = normalize_dns_snapshot(snapshot)
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$mode = [string]$request.operation
+if ($mode -notin @('filter', 'restore')) {
+    throw 'Unsupported DNS operation.'
+}
+$changed = New-Object 'System.Collections.Generic.List[object]'
+function Invoke-Netsh([string[]]$Arguments) {
+    $output = & netsh.exe @Arguments 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "netsh failed: $($output -join ' ')"
+    }
+}
+function Get-CurrentAdapter($Entry) {
+    $guid = [string]$Entry.interface_guid
+    $adapter = Get-NetAdapter -IncludeHidden |
+        Where-Object { $_.InterfaceGuid.ToString() -eq $guid } |
+        Select-Object -First 1
+    if ($null -eq $adapter) {
+        throw "Network adapter '$($Entry.interface_alias)' is not available."
+    }
+    return [int]$adapter.ifIndex
+}
+function Set-FamilyFilter($Entry, [int]$Index) {
+    $context = if ($Entry.address_family -eq 'IPv4') { 'ipv4' } else { 'ipv6' }
+    $servers = if ($Entry.address_family -eq 'IPv4') {
+        @('1.1.1.3', '1.0.0.3')
+    } else {
+        @('2606:4700:4700::1113', '2606:4700:4700::1003')
+    }
+    $netshArgs = @(
+        'interface'
+        $context
+        'set'
+        'dnsservers'
+        "name=$Index"
+        'source=static'
+        "address=$($servers[0])"
+        'register=primary'
+        'validate=no'
+    )
+    Invoke-Netsh $netshArgs
+    for ($i = 1; $i -lt $servers.Count; $i++) {
+        $netshArgs = @(
+            'interface'
+            $context
+            'add'
+            'dnsservers'
+            "name=$Index"
+            "address=$($servers[$i])"
+            "index=$($i + 1)"
+            'validate=no'
+        )
+        Invoke-Netsh $netshArgs
+    }
+}
+function Restore-Family($Entry, [int]$Index) {
+    $context = if ($Entry.address_family -eq 'IPv4') { 'ipv4' } else { 'ipv6' }
+    if ([string]$Entry.dns_source -eq 'dhcp') {
+        $netshArgs = @(
+            'interface'
+            $context
+            'set'
+            'dnsservers'
+            "name=$Index"
+            'source=dhcp'
+        )
+        Invoke-Netsh $netshArgs
+        return
+    }
+    $servers = @($Entry.server_addresses)
+    if ($servers.Count -eq 0) {
+        $netshArgs = @(
+            'interface'
+            $context
+            'set'
+            'dnsservers'
+            "name=$Index"
+            'source=static'
+            'address=none'
+            'register=primary'
+            'validate=no'
+        )
+        Invoke-Netsh $netshArgs
+        return
+    }
+    $netshArgs = @(
+        'interface'
+        $context
+        'set'
+        'dnsservers'
+        "name=$Index"
+        'source=static'
+        "address=$($servers[0])"
+        'register=primary'
+        'validate=no'
+    )
+    Invoke-Netsh $netshArgs
+    for ($i = 1; $i -lt $servers.Count; $i++) {
+        $netshArgs = @(
+            'interface'
+            $context
+            'add'
+            'dnsservers'
+            "name=$Index"
+            "address=$($servers[$i])"
+            "index=$($i + 1)"
+            'validate=no'
+        )
+        Invoke-Netsh $netshArgs
+    }
+}
+$failure = $null
+foreach ($entry in @($request.entries)) {
+    try {
+        $changed.Add($entry)
+        $index = Get-CurrentAdapter $entry
+        if ($mode -eq 'filter') {
+            Set-FamilyFilter $entry $index
+        } else {
+            Restore-Family $entry $index
+        }
+    } catch {
+        $failure = $_.Exception.Message
+        break
+    }
+}
+if ($failure) {
+    $rollbackErrors = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($entry in $changed) {
+        try {
+            $index = Get-CurrentAdapter $entry
+            if ($mode -eq 'filter') {
+                Restore-Family $entry $index
+            } else {
+                Set-FamilyFilter $entry $index
+            }
+        } catch {
+            $rollbackErrors.Add($_.Exception.Message)
+        }
+    }
+    if ($rollbackErrors.Count -gt 0) {
+        throw "DNS operation failed: $failure. Rollback also failed: $($rollbackErrors -join '; ')"
+    }
+    throw "DNS operation failed: $failure. Changes were rolled back."
+}
+"""
+    request = json.dumps({"operation": operation, "entries": entries})
+    run_powershell(script, request)
+
+
 def load_config() -> dict:
     if CONFIG_FILE.exists():
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -249,7 +568,7 @@ class PasswordSetupDialog(tk.Toplevel):
                  font=("Segoe UI", 13, "bold"), bg=BG, fg=TEXT).pack(pady=(20, 4))
         tk.Label(
             self,
-            text="This local password unlocks apps and selections; it is never sent anywhere.",
+            text="This local password gates app restores and DNS settings; it is never sent anywhere.",
             font=("Segoe UI", 9), bg=BG, fg=SUBTEXT,
         ).pack(pady=(0, 16))
 
@@ -291,6 +610,232 @@ class PasswordSetupDialog(tk.Toplevel):
         self.destroy()
 
 
+class WebSafetyDialog(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.app = parent
+        self.title("Web Safety DNS")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        self.geometry("560x440")
+
+        tk.Label(
+            self,
+            text="🌐  Adult-Site DNS Filter",
+            font=("Segoe UI", 15, "bold"),
+            bg=BG,
+            fg=TEXT,
+        ).pack(pady=(20, 8))
+        tk.Label(
+            self,
+            text="Cloudflare Family DNS blocks many adult-content and malware domains.",
+            font=("Segoe UI", 9),
+            bg=BG,
+            fg=SUBTEXT,
+            wraplength=500,
+            justify="center",
+        ).pack(padx=24, pady=(0, 12))
+
+        warning = (
+            "This changes DNS on physical network adapters and requires Windows "
+            "administrator rights. Domain lookups will be sent to Cloudflare. "
+            "DNS cannot reliably detect gore in individual pages, images, or "
+            "videos, and it does not prevent bypass through administrator access, "
+            "VPNs, or encrypted DNS."
+        )
+        tk.Label(
+            self,
+            text=warning,
+            font=("Segoe UI", 9),
+            bg=PANEL,
+            fg=WARNING,
+            wraplength=500,
+            justify="left",
+            padx=14,
+            pady=12,
+        ).pack(fill="x", padx=22, pady=(0, 10))
+        tk.Label(
+            self,
+            text=(
+                "Your current DNS settings are saved in local config.json before "
+                "changes. Enter your dashboard password to restore them."
+            ),
+            font=("Segoe UI", 9),
+            bg=BG,
+            fg=SUBTEXT,
+            wraplength=500,
+            justify="left",
+        ).pack(fill="x", padx=24, pady=(0, 10))
+
+        self.status_label = tk.Label(
+            self, text="", font=("Segoe UI", 9, "bold"), bg=BG, fg=TEXT,
+            wraplength=500, justify="left",
+        )
+        self.status_label.pack(fill="x", padx=24, pady=(0, 8))
+
+        buttons = tk.Frame(self, bg=BG)
+        buttons.pack(fill="x", padx=22, pady=(4, 18))
+        self.enable_button = tk.Button(
+            buttons,
+            text="Enable Adult-Site Filter",
+            command=self._enable_filter,
+            bg=BTN_LOCK,
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+            padx=14,
+            pady=9,
+            cursor="hand2",
+        )
+        self.enable_button.pack(side="left", expand=True, fill="x", padx=(0, 6))
+        self.restore_button = tk.Button(
+            buttons,
+            text="Restore DNS (Password)",
+            command=self._restore_dns,
+            bg=ACCENT,
+            fg=SUBTEXT,
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+            padx=14,
+            pady=9,
+            cursor="hand2",
+        )
+        self.restore_button.pack(side="left", expand=True, fill="x", padx=(6, 0))
+        tk.Button(
+            self,
+            text="Close",
+            command=self._close,
+            bg=PANEL,
+            fg=TEXT,
+            font=("Segoe UI", 9),
+            relief="flat",
+            padx=14,
+            pady=5,
+            cursor="hand2",
+        ).pack(pady=(0, 12))
+
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self._refresh_state()
+
+    def _refresh_state(self):
+        backup = self.app.config_data.get("dns_filter_backup")
+        if backup is not None:
+            try:
+                normalize_dns_snapshot(backup)
+            except ValueError as error:
+                self.status_label.config(
+                    text=f"Saved DNS restore point is invalid: {error}",
+                    fg=LOCKED,
+                )
+                self.enable_button.config(state="disabled")
+                self.restore_button.config(state="disabled")
+                return
+            self.status_label.config(
+                text="A DNS restore point is saved. The filter may be active.",
+                fg=WARNING,
+            )
+            self.enable_button.config(state="disabled")
+            self.restore_button.config(state="normal")
+        else:
+            self.status_label.config(
+                text="Adult-site DNS filter is not enabled by this app.",
+                fg=SUBTEXT,
+            )
+            self.enable_button.config(state="normal")
+            self.restore_button.config(state="disabled")
+
+        if self.app._dns_operation_running:
+            self.enable_button.config(state="disabled", text="Working…")
+            self.restore_button.config(state="disabled", text="Working…")
+        else:
+            self.enable_button.config(text="Enable Adult-Site Filter")
+            self.restore_button.config(text="Restore DNS (Password)")
+
+    def _enable_filter(self):
+        if os.name != "nt":
+            messagebox.showerror(
+                "Windows Required",
+                "The DNS feature is available only on Windows.",
+                parent=self,
+            )
+            return
+        if not is_running_as_administrator():
+            messagebox.showwarning(
+                "Administrator Permission Required",
+                "Close the app, then right-click it and choose 'Run as administrator' "
+                "before enabling or restoring DNS.",
+                parent=self,
+            )
+            return
+        if self.app.config_data.get("dns_filter_backup") is not None:
+            self._refresh_state()
+            return
+        if not messagebox.askyesno(
+            "Confirm DNS Change",
+            "This will set Cloudflare Family DNS on the laptop's physical network "
+            "adapters for IPv4 and IPv6, after saving the current DNS settings. "
+            "Cloudflare will receive DNS domain lookups. This filters many adult "
+            "domains but does not reliably block gore content. Continue?",
+            parent=self,
+        ):
+            return
+        self.app._start_dns_filter(self)
+
+    def _restore_dns(self):
+        if os.name != "nt":
+            messagebox.showerror(
+                "Windows Required",
+                "The DNS feature is available only on Windows.",
+                parent=self,
+            )
+            return
+        if not is_running_as_administrator():
+            messagebox.showwarning(
+                "Administrator Permission Required",
+                "Close the app, then right-click it and choose 'Run as administrator' "
+                "before restoring DNS.",
+                parent=self,
+            )
+            return
+        if self.app.config_data.get("dns_filter_backup") is None:
+            self._refresh_state()
+            return
+        password = simpledialog.askstring(
+            "Restore DNS",
+            "Enter your dashboard password to restore the saved DNS settings:",
+            show="●",
+            parent=self,
+        )
+        if password is None:
+            return
+        if not verify_password(password, self.app.config_data):
+            messagebox.showerror(
+                "Wrong Password",
+                "Incorrect dashboard password. DNS settings were not changed.",
+                parent=self,
+            )
+            return
+        if self.app.config_data.get("password_algorithm") != PASSWORD_ALGORITHM:
+            self.app.config_data.update(create_password_record(password))
+            try:
+                save_config(self.app.config_data)
+            except OSError as error:
+                messagebox.showerror(
+                    "Settings Not Saved",
+                    f"Could not update config.json:\n{error}",
+                    parent=self,
+                )
+                return
+        self.app._start_dns_restore(self)
+
+    def _close(self):
+        if self.app._dns_operation_running:
+            return
+        self.destroy()
+
+
 # ── Main Application ──────────────────────────────────────────────────────────
 
 class ADBDashboard(tk.Tk):
@@ -321,6 +866,8 @@ class ADBDashboard(tk.Tk):
         self._app_states: dict[str, dict[str, bool]] = {}
         self._ui_events = Queue()
         self._status_check_running = False
+        self._dns_operation_running = False
+        self._dns_dialog = None
         self._last_app_refresh_error = ""
         self._custom_app_ids = set(
             normalize_package_ids(self.config_data.get("custom_apps"))
@@ -399,6 +946,20 @@ class ADBDashboard(tk.Tk):
                                       bg=ACCENT, fg=TEXT, font=("Segoe UI", 9),
                                       relief="flat", padx=10, pady=3, cursor="hand2")
         self._refresh_btn.pack(side="right", padx=16)
+
+        self._web_safety_btn = tk.Button(
+            status_frame,
+            text="🌐 Web Safety",
+            command=self._open_web_safety,
+            bg=ACCENT,
+            fg=TEXT,
+            font=("Segoe UI", 9),
+            relief="flat",
+            padx=10,
+            pady=3,
+            cursor="hand2",
+        )
+        self._web_safety_btn.pack(side="right", padx=(0, 8))
 
         # Selectable app catalog
         apps_outer = tk.Frame(self, bg=BG, pady=8)
@@ -535,6 +1096,120 @@ class ADBDashboard(tk.Tk):
 
         self._update_selection_controls()
         self._refresh_action_buttons()
+
+    def _open_web_safety(self):
+        if self._dns_dialog is not None and self._dns_dialog.winfo_exists():
+            self._dns_dialog.lift()
+            self._dns_dialog.focus_force()
+            return
+        self._dns_dialog = WebSafetyDialog(self)
+
+    def _start_dns_filter(self, dialog: WebSafetyDialog):
+        if self._dns_operation_running:
+            return
+        if self.config_data.get("dns_filter_backup") is not None:
+            dialog._refresh_state()
+            return
+        self._dns_operation_running = True
+        dialog._refresh_state()
+        threading.Thread(
+            target=self._do_dns_filter,
+            daemon=True,
+        ).start()
+
+    def _do_dns_filter(self):
+        backup = None
+        saved = False
+        try:
+            backup = read_windows_dns_snapshot()
+            self.config_data["dns_filter_backup"] = backup
+            try:
+                save_config(self.config_data)
+            except OSError:
+                self.config_data.pop("dns_filter_backup", None)
+                raise
+            saved = True
+            run_windows_dns_operation(backup, "filter")
+            self._ui_events.put(
+                (
+                    self._finish_dns_operation,
+                    (
+                        True,
+                        "Cloudflare Family DNS is set on the saved physical adapters.",
+                    ),
+                )
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            if backup is not None and not saved:
+                self.config_data.pop("dns_filter_backup", None)
+            detail = str(error)
+            if saved:
+                detail = (
+                    "DNS setup did not complete. The saved restore point was kept "
+                    f"so you can retry restoration. {detail}"
+                )
+            self._ui_events.put(
+                (self._finish_dns_operation, (False, detail))
+            )
+
+    def _start_dns_restore(self, dialog: WebSafetyDialog):
+        if self._dns_operation_running:
+            return
+        backup = self.config_data.get("dns_filter_backup")
+        try:
+            normalized = normalize_dns_snapshot(backup)
+        except ValueError as error:
+            messagebox.showerror("DNS Restore Point Error", str(error), parent=dialog)
+            return
+        self._dns_operation_running = True
+        dialog._refresh_state()
+        threading.Thread(
+            target=self._do_dns_restore,
+            args=(normalized,),
+            daemon=True,
+        ).start()
+
+    def _do_dns_restore(self, backup: list[dict]):
+        try:
+            run_windows_dns_operation(backup, "restore")
+            self.config_data.pop("dns_filter_backup", None)
+            try:
+                save_config(self.config_data)
+            except OSError as error:
+                self.config_data["dns_filter_backup"] = backup
+                raise RuntimeError(
+                    "DNS was restored, but the saved restore point could not be "
+                    f"cleared from config.json: {error}"
+                ) from error
+            self._ui_events.put(
+                (
+                    self._finish_dns_operation,
+                    (
+                        True,
+                        "The laptop's previous DNS settings have been restored.",
+                    ),
+                )
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            self._ui_events.put(
+                (
+                    self._finish_dns_operation,
+                    (
+                        False,
+                        f"DNS restoration failed. The restore point was kept. {error}",
+                    ),
+                )
+            )
+
+    def _finish_dns_operation(self, succeeded: bool, message: str):
+        self._dns_operation_running = False
+        self._log(message, color=UNLOCKED if succeeded else LOCKED)
+        if self._dns_dialog is not None and self._dns_dialog.winfo_exists():
+            self._dns_dialog._refresh_state()
+        if succeeded:
+            messagebox.showinfo("Web Safety DNS", message, parent=self)
+        else:
+            messagebox.showerror("Web Safety DNS", message, parent=self)
 
     def _add_app_row(self, package_id: str):
         row = tk.Frame(self._app_rows_frame, bg=PANEL, pady=5, padx=8)
