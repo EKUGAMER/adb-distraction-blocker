@@ -17,6 +17,7 @@ import os
 import re
 import ctypes
 import ipaddress
+import tempfile
 import uuid
 from queue import Empty, Queue
 import sys
@@ -37,6 +38,13 @@ ADB_EXECUTABLE = (
     / "platform-tools-latest-windows"
     / "platform-tools"
     / "adb.exe"
+)
+HOSTS_FILE = (
+    Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    / "System32"
+    / "drivers"
+    / "etc"
+    / "hosts"
 )
 
 APP_CATALOG = {
@@ -80,6 +88,21 @@ FAMILY_DNS_SERVERS = {
     "IPv4": ("1.1.1.3", "1.0.0.3"),
     "IPv6": ("2606:4700:4700::1113", "2606:4700:4700::1003"),
 }
+WEB_SAFETY_BLOCKED_DOMAINS = (
+    "seegore.com",
+    "www.seegore.com",
+    "goresee.com",
+    "www.goresee.com",
+    "bestgore.com",
+    "www.bestgore.com",
+    "ync.com",
+    "www.ync.com",
+    "ynt.com",
+    "www.ynt.com",
+)
+HOSTS_BLOCK_START = b"# ADB Distraction Blocker Web Safety - BEGIN"
+HOSTS_BLOCK_END = b"# ADB Distraction Blocker Web Safety - END"
+HOSTS_NO_FINAL_NEWLINE = b"# ADB Distraction Blocker Web Safety - ORIGINAL HAD NO FINAL NEWLINE"
 
 # ── Color palette (dark theme) ───────────────────────────────────────────────
 
@@ -242,6 +265,180 @@ def parse_dns_snapshot(output: str) -> list[dict]:
     except (TypeError, json.JSONDecodeError) as error:
         raise ValueError("Windows returned an unreadable DNS configuration.") from error
     return normalize_dns_snapshot(values)
+
+
+def prepare_hosts_file_contents(contents: bytes, operation: str) -> bytes:
+    if not isinstance(contents, bytes):
+        raise ValueError("The Windows hosts file contents are invalid.")
+    if operation not in {"filter", "restore"}:
+        raise ValueError("Unsupported website-blocking operation.")
+    if contents.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in contents:
+        raise ValueError(
+            "The Windows hosts file uses an unsupported encoding. Convert it to "
+            "ANSI or UTF-8 before enabling Web Safety."
+        )
+
+    lines = contents.splitlines(keepends=True)
+    starts = [
+        index for index, line in enumerate(lines)
+        if line.rstrip(b"\r\n").strip() == HOSTS_BLOCK_START
+    ]
+    ends = [
+        index for index, line in enumerate(lines)
+        if line.rstrip(b"\r\n").strip() == HOSTS_BLOCK_END
+    ]
+    if not starts and not ends:
+        block_range = None
+    elif len(starts) == 1 and len(ends) == 1 and starts[0] < ends[0]:
+        block_range = (starts[0], ends[0])
+    else:
+        raise ValueError(
+            "The managed website-blocking section in the Windows hosts file "
+            "is malformed."
+        )
+
+    expected_block = [HOSTS_BLOCK_START]
+    for domain in WEB_SAFETY_BLOCKED_DOMAINS:
+        encoded_domain = domain.encode("ascii")
+        expected_block.extend(
+            (b"0.0.0.0 " + encoded_domain, b":: " + encoded_domain)
+        )
+    expected_block.append(HOSTS_BLOCK_END)
+
+    if block_range is not None:
+        start, end = block_range
+        existing_block = [
+            line.rstrip(b"\r\n").strip() for line in lines[start:end + 1]
+        ]
+        had_no_final_newline = (
+            len(existing_block) > 1
+            and existing_block[1] == HOSTS_NO_FINAL_NEWLINE
+        )
+        expected_existing_block = list(expected_block)
+        if had_no_final_newline:
+            expected_existing_block.insert(1, HOSTS_NO_FINAL_NEWLINE)
+        if existing_block != expected_existing_block:
+            raise ValueError(
+                "The managed website-blocking section was changed. Review the "
+                "hosts file before enabling or restoring Web Safety."
+            )
+        if operation == "filter":
+            return contents
+        block_was_final = end == len(lines) - 1
+        del lines[start:end + 1]
+        if (
+            had_no_final_newline
+            and block_was_final
+            and start > 0
+            and lines[start - 1].endswith(b"\r\n")
+        ):
+            lines[start - 1] = lines[start - 1][:-2]
+        return b"".join(lines)
+
+    if operation == "restore":
+        return contents
+
+    target_domains = {
+        domain.encode("ascii") for domain in WEB_SAFETY_BLOCKED_DOMAINS
+    }
+    for line in lines:
+        fields = line.split(b"#", 1)[0].split()
+        if len(fields) < 2:
+            continue
+        for hostname in fields[1:]:
+            if hostname.lower() in target_domains:
+                raise ValueError(
+                    "The hosts file already has a custom entry for "
+                    f"{hostname.decode('ascii')}. Review it before enabling "
+                    "Web Safety."
+                )
+
+    had_no_final_newline = bool(
+        contents and not contents.endswith((b"\n", b"\r"))
+    )
+    block_lines = list(expected_block)
+    if had_no_final_newline:
+        block_lines.insert(1, HOSTS_NO_FINAL_NEWLINE)
+    block = b"\r\n".join(block_lines) + b"\r\n"
+    separator = b"\r\n" if had_no_final_newline else b""
+    return contents + separator + block
+
+
+def _write_windows_hosts_file(contents: bytes):
+    temporary_path = None
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".adb-distraction-blocker-",
+            suffix=".tmp",
+            dir=str(HOSTS_FILE.parent),
+        )
+        temporary_path = Path(temporary_name)
+        with os.fdopen(descriptor, "wb") as hosts_file:
+            hosts_file.write(contents)
+            hosts_file.flush()
+            os.fsync(hosts_file.fileno())
+        os.replace(temporary_path, HOSTS_FILE)
+    except OSError as error:
+        cleanup_error = None
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError as cleanup_failure:
+                cleanup_error = cleanup_failure
+        if cleanup_error is not None:
+            raise RuntimeError(
+                f"Could not update the Windows hosts file: {error}. "
+                f"Temporary-file cleanup also failed: {cleanup_error}"
+            ) from error
+        raise RuntimeError(f"Could not update the Windows hosts file: {error}") from error
+
+
+def _flush_windows_dns_cache():
+    try:
+        result = subprocess.run(
+            ["ipconfig.exe", "/flushdns"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=(
+                subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            ),
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
+        raise RuntimeError(f"Could not refresh the Windows DNS cache: {error}") from error
+    if result.returncode != 0:
+        details = (result.stderr or result.stdout).strip()
+        raise RuntimeError(
+            details or "Windows could not refresh the DNS cache."
+        )
+
+
+def _apply_hosts_file_operation(operation: str) -> tuple[bytes, bool]:
+    try:
+        original_contents = HOSTS_FILE.read_bytes()
+    except OSError as error:
+        raise RuntimeError(f"Could not read the Windows hosts file: {error}") from error
+    updated_contents = prepare_hosts_file_contents(original_contents, operation)
+    if updated_contents == original_contents:
+        return original_contents, False
+
+    _write_windows_hosts_file(updated_contents)
+    try:
+        _flush_windows_dns_cache()
+    except (OSError, RuntimeError) as error:
+        try:
+            _write_windows_hosts_file(original_contents)
+            _flush_windows_dns_cache()
+        except (OSError, RuntimeError) as rollback_error:
+            raise RuntimeError(
+                f"Could not update the Windows hosts file: {error}. "
+                f"Hosts-file rollback also failed: {rollback_error}"
+            ) from error
+        raise RuntimeError(
+            f"Could not update the Windows hosts file: {error}. "
+            "The previous hosts file was restored."
+        ) from error
+    return original_contents, True
 
 
 def is_running_as_administrator() -> bool:
@@ -478,8 +675,42 @@ if ($failure) {
     throw "DNS operation failed: $failure. Changes were rolled back."
 }
 """
-    request = json.dumps({"operation": operation, "entries": entries})
-    run_powershell(script, request)
+    def apply_dns_settings(mode: str):
+        request = json.dumps({"operation": mode, "entries": entries})
+        run_powershell(script, request)
+
+    if operation == "filter":
+        original_hosts, hosts_changed = _apply_hosts_file_operation("filter")
+        try:
+            apply_dns_settings("filter")
+        except (OSError, RuntimeError, ValueError) as error:
+            if hosts_changed:
+                try:
+                    _write_windows_hosts_file(original_hosts)
+                    _flush_windows_dns_cache()
+                except (OSError, RuntimeError) as rollback_error:
+                    raise RuntimeError(
+                        f"DNS filtering failed: {error}. Website-block rollback "
+                        f"also failed: {rollback_error}"
+                    ) from error
+            raise
+        return
+
+    apply_dns_settings("restore")
+    try:
+        _apply_hosts_file_operation("restore")
+    except (OSError, RuntimeError, ValueError) as error:
+        try:
+            apply_dns_settings("filter")
+        except (OSError, RuntimeError, ValueError) as rollback_error:
+            raise RuntimeError(
+                f"DNS restoration failed: {error}. Reapplying the Web Safety "
+                f"filter also failed: {rollback_error}"
+            ) from error
+        raise RuntimeError(
+            "The previous DNS settings were restored, but the website block "
+            f"could not be removed. Web Safety DNS was reapplied. {error}"
+        ) from error
 
 
 def load_config() -> dict:
@@ -614,23 +845,26 @@ class WebSafetyDialog(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.app = parent
-        self.title("Web Safety DNS")
+        self.title("Web Safety")
         self.configure(bg=BG)
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
-        self.geometry("560x440")
+        self.geometry("560x470")
 
         tk.Label(
             self,
-            text="🌐  Adult-Site DNS Filter",
+            text="🌐  Web Safety Filter",
             font=("Segoe UI", 15, "bold"),
             bg=BG,
             fg=TEXT,
         ).pack(pady=(20, 8))
         tk.Label(
             self,
-            text="Cloudflare Family DNS blocks many adult-content and malware domains.",
+            text=(
+                "Cloudflare Family DNS plus an exact-domain block for the "
+                "listed websites."
+            ),
             font=("Segoe UI", 9),
             bg=BG,
             fg=SUBTEXT,
@@ -641,9 +875,10 @@ class WebSafetyDialog(tk.Toplevel):
         warning = (
             "This changes DNS on physical network adapters and requires Windows "
             "administrator rights. Domain lookups will be sent to Cloudflare. "
-            "DNS cannot reliably detect gore in individual pages, images, or "
-            "videos, and it does not prevent bypass through administrator access, "
-            "VPNs, or encrypted DNS."
+            "The app also adds the listed websites to the Windows hosts file. "
+            "This cannot detect gore inside pages or media, block other hostnames, "
+            "or prevent administrator, VPN, and encrypted-DNS bypasses. Restore "
+            "before deleting the app so its hosts-file entries are removed."
         )
         tk.Label(
             self,
@@ -659,8 +894,9 @@ class WebSafetyDialog(tk.Toplevel):
         tk.Label(
             self,
             text=(
-                "Your current DNS settings are saved in local config.json before "
-                "changes. Enter your dashboard password to restore them."
+                "Your DNS settings are saved in local config.json before changes. "
+                "The app removes only its own marked hosts-file entries on restore. "
+                "Enter your dashboard password to restore."
             ),
             font=("Segoe UI", 9),
             bg=BG,
@@ -679,7 +915,7 @@ class WebSafetyDialog(tk.Toplevel):
         buttons.pack(fill="x", padx=22, pady=(4, 18))
         self.enable_button = tk.Button(
             buttons,
-            text="Enable Adult-Site Filter",
+            text="Enable Web Safety",
             command=self._enable_filter,
             bg=BTN_LOCK,
             fg="white",
@@ -692,7 +928,7 @@ class WebSafetyDialog(tk.Toplevel):
         self.enable_button.pack(side="left", expand=True, fill="x", padx=(0, 6))
         self.restore_button = tk.Button(
             buttons,
-            text="Restore DNS (Password)",
+            text="Restore Settings (Password)",
             command=self._restore_dns,
             bg=ACCENT,
             fg=SUBTEXT,
@@ -733,14 +969,18 @@ class WebSafetyDialog(tk.Toplevel):
                 self.restore_button.config(state="disabled")
                 return
             self.status_label.config(
-                text="A DNS restore point is saved. The filter may be active.",
+                text=(
+                    "A restore point is saved. If Web Safety was enabled before "
+                    "this update, restore once and enable again to install the "
+                    "listed website blocks."
+                ),
                 fg=WARNING,
             )
             self.enable_button.config(state="disabled")
             self.restore_button.config(state="normal")
         else:
             self.status_label.config(
-                text="Adult-site DNS filter is not enabled by this app.",
+                text="Web Safety is not enabled by this app.",
                 fg=SUBTEXT,
             )
             self.enable_button.config(state="normal")
@@ -750,8 +990,8 @@ class WebSafetyDialog(tk.Toplevel):
             self.enable_button.config(state="disabled", text="Working…")
             self.restore_button.config(state="disabled", text="Working…")
         else:
-            self.enable_button.config(text="Enable Adult-Site Filter")
-            self.restore_button.config(text="Restore DNS (Password)")
+            self.enable_button.config(text="Enable Web Safety")
+            self.restore_button.config(text="Restore Settings (Password)")
 
     def _enable_filter(self):
         if os.name != "nt":
@@ -774,10 +1014,12 @@ class WebSafetyDialog(tk.Toplevel):
             return
         if not messagebox.askyesno(
             "Confirm DNS Change",
-            "This will set Cloudflare Family DNS on the laptop's physical network "
-            "adapters for IPv4 and IPv6, after saving the current DNS settings. "
-            "Cloudflare will receive DNS domain lookups. This filters many adult "
-            "domains but does not reliably block gore content. Continue?",
+            "This will set Cloudflare Family DNS on physical network adapters "
+            "for IPv4 and IPv6, and add exact entries for seegore.com, goresee.com, "
+            "bestgore.com, ync.com, and ynt.com (including their www hostnames) "
+            "to the Windows hosts file. The previous DNS settings are saved first. "
+            "Cloudflare will receive DNS lookups. This does not scan page/media "
+            "content or guarantee blocking of other hostnames. Continue?",
             parent=self,
         ):
             return
@@ -804,7 +1046,8 @@ class WebSafetyDialog(tk.Toplevel):
             return
         password = simpledialog.askstring(
             "Restore DNS",
-            "Enter your dashboard password to restore the saved DNS settings:",
+            "Enter your dashboard password to restore DNS and remove this app's "
+            "website-blocking entries:",
             show="●",
             parent=self,
         )
@@ -1135,7 +1378,7 @@ class ADBDashboard(tk.Tk):
                     self._finish_dns_operation,
                     (
                         True,
-                        "Cloudflare Family DNS is set on the saved physical adapters.",
+                        "Web Safety DNS and the listed website blocks are enabled.",
                     ),
                 )
             )
@@ -1186,7 +1429,8 @@ class ADBDashboard(tk.Tk):
                     self._finish_dns_operation,
                     (
                         True,
-                        "The laptop's previous DNS settings have been restored.",
+                        "The previous DNS settings were restored and this app's "
+                        "website-blocking entries were removed.",
                     ),
                 )
             )

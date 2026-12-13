@@ -83,18 +83,35 @@ Only one authorized Android device may be connected at a time. When the
 dashboard finds multiple devices, it disables actions rather than choosing a
 device unpredictably.
 
-## Optional Web Safety DNS (Windows laptop)
+## Optional Web Safety DNS and website blocks (Windows laptop)
 
-Open **Web Safety** and enable the Cloudflare Family DNS filter to block many
-adult-content and malware domains on the laptop's physical network adapters.
-Windows administrator rights are required. Before changing settings, the app
-saves the existing IPv4 and IPv6 DNS configuration in the local `config.json`.
-Use **Restore DNS (Password)** in the app to restore it.
+Open **Web Safety** and enable the filter to use Cloudflare Family DNS on the
+laptop's physical network adapters and block these exact website hostnames in
+the Windows hosts file:
 
-This is a domain-level filter, not a content scanner. It cannot reliably
-identify gore or other graphic material inside pages, images, videos, search
-results, or social-media feeds. It also cannot guarantee protection against
-administrator-level changes, VPNs, encrypted DNS, or other bypasses. For
+- `seegore.com` and `www.seegore.com`
+- `goresee.com` and `www.goresee.com`
+- `bestgore.com` and `www.bestgore.com`
+- `ync.com` and `www.ync.com`
+- `ynt.com` and `www.ynt.com`
+
+Both `ync.com` and `ynt.com` are included because the requested name was
+uncertain. This user-provided exact-host list is not a complete list of sites.
+The host block remains active until **Restore Settings (Password)** is used;
+that action restores saved DNS and removes only the app's marked hosts-file
+section. Existing hosts-file content outside that section is preserved.
+Restore Web Safety before deleting the app, or its hosts-file entries will remain.
+Administrator rights are required. Before changing DNS, the app saves the
+existing IPv4 and IPv6 configuration in local `config.json`.
+If Web Safety was already enabled before this update, restore it once and enable
+it again to add the new website entries.
+
+Cloudflare Family DNS is a domain-level filter, not a content scanner. The
+hosts-file list blocks only the exact names above (including `www`); it does not
+cover unknown domains, arbitrary subdomains, or gore inside pages, images,
+videos, search results, or social-media feeds. Administrator-level changes,
+VPNs, and encrypted DNS can bypass the filter. This Windows feature is separate
+from **Lock Distractions** and does not filter the connected Android phone. For
 stronger household controls, use a standard Windows account and have a trusted
 administrator retain the administrator password.
 
@@ -109,7 +126,7 @@ does not filter your Android phone or other devices.
 - An Android phone with **Developer options** and **USB debugging** enabled.
 - A USB cable and authorization of this computer on the phone.
 - Windows administrator permission is required only to enable or restore Web
-  Safety DNS settings.
+  Safety DNS and hosts-file settings.
 - For the prebuilt release ZIP: no separate Python or ADB installation is
   needed.
 - To run from source: Python 3.11 or later with Tkinter. To build the Windows
@@ -134,8 +151,10 @@ does not filter your Android phone or other devices.
    select **Unlock Apps**.
 
 Use **Refresh** to check the connection manually. The dashboard also checks
-the ADB connection periodically. To use Web Safety DNS, right-click the app,
-choose **Run as administrator**, then open **Web Safety**. You can run the app
+the ADB connection periodically. To enable Web Safety, right-click the app,
+choose **Run as administrator**, open **Web Safety**, and select **Enable Web
+Safety** after reviewing the confirmation. Use **Restore Settings (Password)**
+to restore DNS and remove the app-managed website entries. You can run the app
 normally for Android app controls.
 
 ## Run from source
