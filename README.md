@@ -92,7 +92,9 @@ device unpredictably.
 
 ## Install and launch the prebuilt app
 
-1. Download and extract `ADB-Distraction-Blocker-Windows.zip`.
+1. Download and extract
+   [`ADB-Distraction-Blocker-Windows.zip`](https://github.com/EKUGAMER/adb-distraction-blocker/releases/download/v0.3.0/ADB-Distraction-Blocker-Windows.zip)
+   from the [v0.3.0 pre-release](https://github.com/EKUGAMER/adb-distraction-blocker/releases/tag/v0.3.0).
 2. Run `ADB Distraction Blocker.exe`.
 3. On first launch, create and confirm a dashboard password (at least eight
    characters).
